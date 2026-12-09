@@ -37,6 +37,9 @@ OPTIONS (added BEFORE the blant.exe name)
 	out smaller than the biggest community found, which is one of its starts. It costs extra builder time.
 	Environment: BLANT_CLUSTERS_TABUSWAP_STARTS sets the number of starts besides the peel (default 8);
 	BLANT_CLUSTERS_TABUSWAP_ITERS (default 1000) sets how many swaps without improvement end each start.
+    -a: like -B, but the search is simulated annealing instead of TabuSwap: random swaps (a low-degree member out, an
+	outsider reached from S in) accepted with probability exp(gain/T). T restarts at T0 on every improvement and cools
+	to T0/100 as the swaps without improvement reach BLANT_CLUSTERS_TABUSWAP_ITERS.
     -sSAMPLE_METHOD: BLANT's sampling method (reasonable choices are MCMC, NBE, EBE, or RES)
     -o OVERLAP: (default 0.5); the maximum allowed fractional overlap between a new cluster and any one previously discovered
 	cluster (though it can overlap by more than this with MULTIPLE previous clusters). If it overlaps more than this with
@@ -101,6 +104,9 @@ CORE_STALL=5  # stop refining after this many consecutive non-improving rounds
 TABUSWAP=0
 TABUSWAP_STARTS=${BLANT_CLUSTERS_TABUSWAP_STARTS:-8}
 TABUSWAP_ITERS=${BLANT_CLUSTERS_TABUSWAP_ITERS:-1000}
+SEARCH=tabu # -a switches the -B search to simulated annealing
+ANNEAL_T0=${BLANT_CLUSTERS_ANNEAL_T0:-1}
+ANNEAL_TOUR=${BLANT_CLUSTERS_ANNEAL_TOUR:-4}
 
 while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
     case "$1" in
@@ -132,6 +138,7 @@ while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
     -X) CORE_ITERS="$2"; shift 2;;
     -X[0-9]*) CORE_ITERS="`echo $1|sed 's/^-X//'`"; shift 1;;
     -B) TABUSWAP=1; shift;;
+    -a) TABUSWAP=1; SEARCH=anneal; shift;;
     -*) die "unknown option '$1'";;
     esac
 done
@@ -139,6 +146,8 @@ done
 echo "X$CORE_ITERS" | grep '^X[0-9][0-9]*$' >/dev/null || die "-X needs a non-negative integer, not '$CORE_ITERS'"
 echo "X$TABUSWAP_STARTS" | grep '^X-*[0-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_TABUSWAP_STARTS must be an integer, not '$TABUSWAP_STARTS'"
 echo "X$TABUSWAP_ITERS" | grep '^X[0-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_TABUSWAP_ITERS must be a non-negative integer, not '$TABUSWAP_ITERS'"
+echo "X$ANNEAL_T0" | grep -E '^X([0-9]+\.?[0-9]*|\.[0-9]+)$' >/dev/null || die "BLANT_CLUSTERS_ANNEAL_T0 must be a non-negative number, not '$ANNEAL_T0'"
+echo "X$ANNEAL_TOUR" | grep '^X[1-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_ANNEAL_TOUR must be a positive integer, not '$ANNEAL_TOUR'"
 [ $TABUSWAP = 1 ] || TABUSWAP_STARTS=-1
 # with -B, of two communities of the same size the one with more edges comes first, so that it is the one the overlap
 # filter keeps (with -M every large community has the same size, and the TabuSwap is usually the densest)
@@ -258,6 +267,7 @@ for edgeDensity in "${EDs[@]}"; do
 	    BEGIN{if("'$RANDOM_SEED'") srand('$RANDOM_SEED');else Srand();OFS="\t"; ID=0; edgePredict='"$EDGE_PREDICT"';
 		ED='$edgeDensity'; maxClus='$maxClus'; coreIters='$CORE_ITERS'; coreStall='$CORE_STALL'; minEdgeMean='$minEdgeMean';
 		tabuswapStarts='$TABUSWAP_STARTS'; tabuswapIters='$TABUSWAP_ITERS'; # (-B): starts besides the peel (-1 = off), tabu steps
+		searchMode="'$SEARCH'"; annealT0='$ANNEAL_T0'; annealTour='$ANNEAL_TOUR'; # (-a): simulated annealing instead
 		M=1*'$minClusArg'; if(M>=1) minClus=M;
 		else {
 		    m='$numEdges'; n='$numNodes'; eps=m/choose(n,2);
@@ -493,15 +503,26 @@ for edgeDensity in "${EDs[@]}"; do
 		}
 		return "";
 	    }
-	    # S is returned if it beats the best of this start (return 1) and the overall best
+	    # returns 1 if S beats the best of this start; it is kept (in runBest) only if it could also beat the overall best
 	    function TabuSwapRecord(    v) {
 		if(!CoreValid() || Slen>maxClus || (edgeCount>0 && wgtEdgeCount/edgeCount<minEdgeMean)) return 0;
 		if(Slen<runN || (Slen==runN && edgeCount<=runE)) return 0;
 		runN=Slen; runE=edgeCount;
+		if(Slen>tabuswapN || (Slen==tabuswapN && edgeCount>tabuswapE)) { delete runBest; for(v in S) runBest[v]=1; runHas=1; }
+		return 1;
+	    }
+	    # A community must be connected, and neither the peel nor a swap set has to be. So the best set of each start is
+	    # cut to its largest component (trimmed back to the threshold if that drops it below) before it competes with
+	    # the other starts; checking only the overall winner would let a disconnected set beat a larger connected one.
+	    function TabuSwapEndStart(    comp,v,x) {
+		if(!runHas) return; runHas=0;
+		TabuSwapComponent(runBest,comp); TabuSwapLoad(comp); CoreInit();
+		while(Slen>1 && !CoreValid() && (x=CoreWorstIn())!="") CoreDrop(x);
+		if(Slen<2 || !CoreValid() || (edgeCount>0 && wgtEdgeCount/edgeCount<minEdgeMean)) return;
+		if(TabuSwapComponent(S,comp)<Slen) return;
 		if(Slen>tabuswapN || (Slen==tabuswapN && edgeCount>tabuswapE)) {
 		    delete tabuswapBest; for(v in S) tabuswapBest[v]=1; tabuswapN=Slen; tabuswapE=edgeCount; tabuswapFrom=tabuswapStart;
 		}
-		return 1;
 	    }
 	    function TabuSwapSearch(iters,    noimp,u,v) {
 		CoreInit(); runN=0; runE=-1;
@@ -521,6 +542,44 @@ for edgeDensity in "${EDs[@]}"; do
 		    CoreAdd(u); tabuswapTabuRem[u]=tabuswapIt+MAX(3,int(Slen/10))+int(rand()*4); # nor drop the new one soon
 		}
 	    }
+	    # simulated annealing (-a): the TabuSwap starts, record and budget, with Metropolis moves instead of tabu
+	    function AnnealAdj(    v,w,n) { # indexable adjacency, so a random neighbor costs O(1)
+		for(v in edge) { n=0; for(w in edge[v]) adj[v][++n]=w; adjN[v]=n; }
+	    }
+	    function AnnealPickIn(    i,v,b) { # fewest edges into S among annealTour random members
+		b="";
+		for(i=1;i<=annealTour;i++) { v=mem[1+int(rand()*Slen)]; if(b=="" || edgesIntoS[v]<edgesIntoS[b]) b=v; }
+		return b;
+	    }
+	    function AnnealPickOut(    i,t,x,w,b) {
+		b="";
+		for(i=1;i<=annealTour;i++) for(t=0;t<16;t++) {
+		    x=mem[1+int(rand()*Slen)]; if(!adjN[x]) continue;
+		    w=adj[x][1+int(rand()*adjN[x])];
+		    if(w in S) continue;
+		    if(b=="" || edgesIntoS[w]>edgesIntoS[b]) b=w;
+		    break;
+		}
+		return b=="" ? CoreBestOut() : b;
+	    }
+	    function AnnealSearch(iters,    noimp,u,v,d,T,decay) {
+		CoreInit(); runN=0; runE=-1;
+		CoreGrow(); TabuSwapRecord();
+		noimp=0; decay=log(0.01)/MAX(iters,1); # T falls from T0 to T0/100 over iters steps without improvement
+		while(noimp<iters && Slen<maxClus && Slen>0) {
+		    ++noimp; ++tabuswapSteps;
+		    if(CoreValid()) { # one more node fits: take it, then aim one node higher again
+			CoreGrow(); if(TabuSwapRecord()) noimp=0;
+			if(Slen>=maxClus || (u=AnnealPickOut())=="") break;
+			CoreAdd(u); continue;
+		    }
+		    v=AnnealPickIn(); if((u=AnnealPickOut())=="") break;
+		    d=edgesIntoS[u]-edgesIntoS[v]-(((v in edge) && (u in edge[v]))?1:0); # change in edgeCount
+		    T=annealT0*exp(decay*noimp);
+		    if(d>=0 || (T>0 && rand()<exp(d/T))) { CoreDrop(v); CoreAdd(u); ++annealAccepted; }
+		}
+	    }
+	    function SearchFrom() { if(searchMode=="anneal") AnnealSearch(tabuswapIters); else TabuSwapSearch(tabuswapIters); }
 	    # the size of largest connected component of set, into out
 	    function TabuSwapComponent(set,out,    s,v,w,q,h,t,seen,best,n) {
 		delete out; best=0;
@@ -533,18 +592,14 @@ for edgeDensity in "${EDs[@]}"; do
 	    }
 	    function TabuSwapPhase(    i,j,b,used,start,comp,oldOrder) {
 		oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]="";
-		tabuswapN=0; tabuswapE=-1; delete tabuswapBest; tabuswapSteps=0;
+		tabuswapN=0; tabuswapE=-1; delete tabuswapBest; tabuswapSteps=0; runHas=0;
+		if(searchMode=="anneal") AnnealAdj();
 		tabuswapStart="peel"; TabuSwapPeel(start); tabuswapPeelN=length(start);
-		TabuSwapLoad(start); TabuSwapSearch(tabuswapIters);
+		TabuSwapLoad(start); SearchFrom(); TabuSwapEndStart();
 		for(j=1; j<=tabuswapStarts; j++) { # then the largest communities reported above
 		    b=0; for(i=1;i<=numClus;i++) if(!(i in used) && (b==0 || length(cluster[i])>length(cluster[b]))) b=i;
 		    if(!b) break;
-		    used[b]=1; tabuswapStart="community "j; TabuSwapLoad(cluster[b]); TabuSwapSearch(tabuswapIters);
-		}
-		if(tabuswapN>0 && TabuSwapComponent(tabuswapBest,comp)<tabuswapN) { # a community must be connected
-		    TabuSwapLoad(comp); Slen=length(S);
-		    delete tabuswapBest; tabuswapN=0;
-		    if(CoreValid() && (edgeCount==0 || wgtEdgeCount/edgeCount>=minEdgeMean)) { for(i in S) tabuswapBest[i]=1; tabuswapN=Slen; }
+		    used[b]=1; tabuswapStart="community "j; TabuSwapLoad(cluster[b]); SearchFrom(); TabuSwapEndStart();
 		}
 		TabuSwapLoad(tabuswapBest);
 		PROCINFO["sorted_in"]=oldOrder;
@@ -692,7 +747,10 @@ for edgeDensity in "${EDs[@]}"; do
 			PROCINFO["sorted_in"]=oldOrder;
 			print "";
 		    }
-		    if('$VERBOSE')
+		    if('$VERBOSE' && searchMode=="anneal")
+			printf "CORE anneal: peel start %d nodes; best %d nodes, %d edges, from %s; %d search steps, %d accepted swaps\n",
+			    tabuswapPeelN, tabuswapN, edgeCount, tabuswapFrom, tabuswapSteps, annealAccepted >"/dev/stderr"
+		    else if('$VERBOSE')
 			printf "CORE TabuSwap: peel start %d nodes; best %d nodes, %d edges, from %s; %d search steps\n",
 			    tabuswapPeelN, tabuswapN, edgeCount, tabuswapFrom, tabuswapSteps >"/dev/stderr"
 		}
